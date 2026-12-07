@@ -151,7 +151,7 @@ end
 -- Returns sent_id, omit_id, err. false omits id (notification). nil allocates one.
 local function resolve_id(self, id)
 	if id == nil then
-		self.next_id = (self.next_id or 0) + 1
+		self.next_id = self.next_id + 1
 		return self.next_id
 	end
 	if id == false then return nil, true end
@@ -339,12 +339,6 @@ local function build_headers(self, headers, ctype, len)
 	return h
 end
 
-local function post_json(self, payload, headers, resource, timeout)
-	return self.request_handler(self, payload,
-		build_headers(self, headers, "application/json", #payload),
-		resource or "", "POST", timeout)
-end
-
 mm.validate_response = function(self, t) return validate_response(t) end
 
 function mm:request_table(method, params, id)
@@ -374,7 +368,9 @@ function mm:request(method, params, id, headers, resource, timeout)
 	if not request_tbl then return nil, err end
 	local payload, eerr = safe_encode(request_tbl)
 	if not payload then return nil, eerr end
-	local body, code, rheaders, raw, derr = post_json(self, payload, headers, resource, timeout)
+	local body, code, rheaders, raw, derr = self.request_handler(self, payload,
+		build_headers(self, headers, "application/json", #payload),
+		resource, "POST", timeout)
 	-- Transport failure keeps nil, message. A notification does not require a body.
 	if type(code) ~= "number" or derr then
 		return body, code, rheaders, raw, derr
@@ -396,6 +392,109 @@ mm.rpc_string = mm.request_string
 
 function mm:notify(method, params, headers, resource, timeout)
 	return self:request(method, params, false, headers, resource, timeout)
+end
+
+-- Each call is { method, params, id }, the same order as request.
+-- false is a notification. A failure restores next_id.
+function mm:batch_table(calls)
+	if type(calls) ~= "table" then
+		return nil, "jsonreq: batch must be an array"
+	end
+	local kind = classify(calls)
+	if kind == "empty" or (kind == "array" and #calls == 0) then
+		return nil, "jsonreq: batch must contain at least one call"
+	end
+	if kind ~= "array" then
+		return nil, "jsonreq: batch must be an array"
+	end
+	local saved = self.next_id
+	local out, seen = {}, {}
+	for i = 1, #calls do
+		local call = calls[i]
+		if type(call) ~= "table" then
+			self.next_id = saved
+			return nil, "jsonreq: batch call must be a method, params, id list"
+		end
+		local req, err = self:request_table(call[1], call[2], call[3])
+		if not req then
+			self.next_id = saved
+			return nil, err
+		end
+		if req.id ~= nil then
+			local key = is_json_null(req.id) and _M.json.null or req.id
+			if seen[key] then
+				self.next_id = saved
+				return nil, "jsonreq: batch id is duplicated"
+			end
+			seen[key] = true
+		end
+		out[i] = req
+	end
+	return out
+end
+
+function mm:batch_string(calls)
+	return encode_tbl(self:batch_table(calls))
+end
+
+local function batch_wanted(requests)
+	local wanted, n = {}, 0
+	for i = 1, #requests do
+		local id = requests[i].id
+		if id ~= nil then
+			wanted[is_json_null(id) and _M.json.null or id] = true
+			n = n + 1
+		end
+	end
+	return wanted, n
+end
+
+function mm:batch(calls, headers, resource, timeout)
+	if not self.enabled then return nil, "disabled" end
+	local requests, err = self:batch_table(calls)
+	if not requests then return nil, err end
+	local payload, eerr = safe_encode(requests)
+	if not payload then return nil, eerr end
+	local body, code, rheaders, raw, derr = self.request_handler(self, payload,
+		build_headers(self, headers, "application/json", #payload),
+		resource, "POST", timeout)
+	if type(code) ~= "number" or derr then
+		return body, code, rheaders, raw, derr
+	end
+	local wanted, expect = batch_wanted(requests)
+	if expect == 0 then
+		if body == nil or (type(body) == "table" and next(body) == nil) then
+			return body, code, rheaders, raw
+		end
+		return nil, code, rheaders, raw, "jsonreq: batch response unexpected"
+	end
+	if body == nil or (type(body) == "table" and next(body) == nil) then
+		return nil, code, rheaders, raw, "jsonreq: empty response"
+	end
+	if is_array(body) then
+		local got, n = {}, 0
+		for i = 1, #body do
+			local verr = validate_response(body[i])
+			if verr then return nil, code, rheaders, raw, verr end
+			local id = body[i].id
+			local key = is_json_null(id) and _M.json.null or id
+			if got[key] then
+				return nil, code, rheaders, raw, "jsonreq: batch response id is duplicated"
+			end
+			if not wanted[key] then
+				return nil, code, rheaders, raw, "jsonreq: response id does not match request"
+			end
+			got[key] = true
+			n = n + 1
+		end
+		if n ~= expect then
+			return nil, code, rheaders, raw, "jsonreq: batch response missing id"
+		end
+		return body, code, rheaders, raw
+	end
+	local verr = validate_response(body)
+	if verr then return nil, code, rheaders, raw, verr end
+	return body, code, rheaders, raw
 end
 
 function mm:response_table(result, id)
@@ -438,7 +537,7 @@ function mm:call(payload, headers, resource, method, timeout)
 	end
 	payload = payload or ""
 	local h = build_headers(self, headers, "application/json", #payload)
-	return self.request_handler(self, payload, h, resource or "", method or "POST", timeout)
+	return self.request_handler(self, payload, h, resource, method, timeout)
 end
 
 function mm:get(resource, headers, timeout) return self:call(nil, headers, resource, "GET", timeout) end

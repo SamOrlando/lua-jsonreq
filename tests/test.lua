@@ -356,6 +356,89 @@ test("response and error are builders", function()
 	eq(code, 200); eq(body.error.code, -32601); eq(body.result, nil); eq(body.error.data, nil)
 end)
 
+test("batch posts an array and matches ids in any order", function()
+	local calls = 0
+	local c = jr.new({
+		url = "http://h",
+		params = { token = "k" },
+		root = { trace = "t" },
+		transport = function(r)
+			calls = calls + 1
+			local buf = {}
+			if r.source then
+				while true do local ch = r.source(); if not ch then break end; buf[#buf + 1] = ch end
+			end
+			local sent = json.decode(table.concat(buf))
+			eq(#sent, 2)
+			eq(sent[1].method, "sum"); eq(sent[1].params.token, "k"); eq(sent[1].trace, "t")
+			eq(sent[2].method, "sub")
+			r.sink(string.format(
+				'[{"jsonrpc":"2.0","result":19,"id":%s},{"jsonrpc":"2.0","result":7,"id":%s}]',
+				json.encode(sent[2].id), json.encode(sent[1].id)))
+			r.sink(nil)
+			return 1, 200, {}
+		end,
+	})
+	local raw = c:batch_string({ { "sum", { a = 1 }, 5 } })
+	eq(raw:sub(1, 1), "[")
+	local body, code = c:batch({ { "sum", { a = 1 } }, { "sub", { n = 23 } } })
+	eq(code, 200); eq(body[1].result, 19); eq(body[2].result, 7); eq(calls, 1)
+	eq(c.next_id, 2)
+end)
+
+test("batch notification, empty list, and id checks", function()
+	local calls = 0
+	local function transport(r)
+		calls = calls + 1
+		local buf = {}
+		if r.source then
+			while true do local ch = r.source(); if not ch then break end; buf[#buf + 1] = ch end
+		end
+		local sent = json.decode(table.concat(buf))
+		local ids = 0
+		for i = 1, #sent do if sent[i].id ~= nil then ids = ids + 1 end end
+		if ids == 0 then return 1, 204, {} end
+		if ids == 1 then
+			r.sink(string.format('[{"jsonrpc":"2.0","result":1,"id":%s}]', json.encode(sent[1].id)))
+			r.sink(nil)
+			return 1, 200, {}
+		end
+		r.sink('{"jsonrpc":"2.0","error":{"code":-32600,"message":"Invalid Request"},"id":null}')
+		r.sink(nil)
+		return 1, 200, {}
+	end
+	local c = jr.new({ url = "http://h", transport = transport })
+	local body, code = c:batch({ { "sum", { 1 } }, { "log", { "ready" }, false } })
+	eq(code, 200); eq(#body, 1); eq(body[1].result, 1)
+
+	body, code = c:batch({ { "log", { "a" }, false }, { "log", { "b" }, false } })
+	eq(code, 204); eq(body, nil); eq(c.next_id, 1)
+
+	local r, e = c:batch({})
+	eq(r, nil); assert(tostring(e):find("at least one"), e)
+	r, e = c:batch({ { "ok" }, { 1 } })
+	eq(r, nil); assert(tostring(e):find("method"), e); eq(c.next_id, 1)
+	r, e = c:batch({ { "a", nil, 1 }, { "b", nil, 1 } })
+	eq(r, nil); assert(tostring(e):find("duplicated"), e); eq(c.next_id, 1)
+	eq(calls, 2)
+
+	body, code = c:batch({ { "a" }, { "b" } })
+	eq(code, 200); eq(body.error.code, -32600); eq(body.id, json.null)
+
+	c.transport = function()
+		return 1, 200, {}
+	end
+	-- the sink-less handler above does not apply; use a body that omits one id
+	c.transport = fake(200, '[{"jsonrpc":"2.0","result":1,"id":1}]')
+	c.next_id = 0
+	local _, status, _, _, err = c:batch({ { "a" }, { "b" } })
+	eq(status, 200); assert(tostring(err):find("missing"), err)
+
+	c.enabled = false
+	r, e = c:batch({ { "a" } })
+	eq(r, nil); eq(e, "disabled")
+end)
+
 test("no globals leaked", function()
 	for _, k in ipairs({ "mm", "verbose", "encode", "decode", "random_string", "json" }) do eq(rawget(_G, k), nil, k) end
 end)

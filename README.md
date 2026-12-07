@@ -84,7 +84,11 @@ Every call sets `Content-Type` to `application/json` and `Content-Length` to the
 * A JSON `null` standing in for the unused member is accepted (`"error": null` beside a result, or `"result": null` beside an error). A real result beside a real error is rejected.
 * `:validate_response(table)` checks that shape. It does not compare the id with a request.
 
-This client does not send a batch or speak JSON-RPC 1.0.
+This client does not speak JSON-RPC 1.0.
+
+`:batch(calls, headers, resource, timeout)` posts one JSON array. Each call is `{ method, params, id }`, the same order as `:request`. `false` is a notification. `:batch_table` builds the array and `:batch_string` encodes it. An empty list, a sparse list, or a duplicate id is rejected and sends nothing. A rejected call does not advance the id counter.
+
+The response array may arrive in any order. Every response id must match a request id, and every request id must appear once. When every call is a notification, an empty body is success. A server that rejects the whole batch returns one response object instead of an array; that object is returned as the body.
 
 ### JSON-RPC responses
 
